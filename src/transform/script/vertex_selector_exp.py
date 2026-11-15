@@ -1504,6 +1504,22 @@ class VertexSelectorNode(object):
             np.arange(1, self.horizon_N + 1, dtype=np.float64) * float(self.prediction_dt)
         )
         self._horizon_layout_cache = {}
+        # Obstacle inflation of published selected groups: each convex group's
+        # edges are offset outward by near_shift when the edge is within
+        # near_dist of the ego center, linearly down to 0 at far_dist, and the
+        # inflated convex hull replaces the group's vertices.
+        self.obstacle_inflation_enable = _as_bool(rospy.get_param(
+            "~obstacle_inflation_enable",
+            self.selector_cfg.get("obstacle_inflation_enable", True)), True)
+        self.obstacle_inflation_near_dist = float(rospy.get_param(
+            "~obstacle_inflation_near_dist",
+            self.selector_cfg.get("obstacle_inflation_near_dist", 0.5)))
+        self.obstacle_inflation_near_shift = float(rospy.get_param(
+            "~obstacle_inflation_near_shift",
+            self.selector_cfg.get("obstacle_inflation_near_shift", 0.15)))
+        self.obstacle_inflation_far_dist = float(rospy.get_param(
+            "~obstacle_inflation_far_dist",
+            self.selector_cfg.get("obstacle_inflation_far_dist", 3.0)))
         # Perception-dropout hold.  When a cycle suddenly reports zero selected
         # vertices, treat it as a possible perception miss: keep publishing the
         # last non-empty selection for up to N consecutive cycles before
@@ -4158,6 +4174,110 @@ class VertexSelectorNode(object):
             # Preserve behavior for mocked/nonstandard publishers.
             return True
 
+    def _inflation_radius(self, dist):
+        """Distance-dependent inflation: near_shift for d <= near_dist, linear to
+        0 at far_dist, 0 beyond."""
+        near_d = float(self.obstacle_inflation_near_dist)
+        far_d = float(self.obstacle_inflation_far_dist)
+        ratio = (far_d - float(dist)) / max(far_d - near_d, 1.0e-9)
+        return float(self.obstacle_inflation_near_shift) * min(1.0, max(0.0, ratio))
+
+    def _inflate_convex_group(self, V, ego):
+        """Inflate one CCW convex group outward and return its convex hull (CCW).
+
+        Each edge is offset along its outward normal by r(distance ego->edge).
+        A new vertex is the intersection of the two adjacent offset edges; if
+        that miter is degenerate or too long (sharp corner / unequal offsets)
+        the corner is bevelled (two offset endpoints + bisector point).  The
+        convex hull of those points is the inflated obstacle.
+        """
+        n = int(V.shape[0])
+        if n < 3:
+            return V
+        if signed_polygon_area(V) < 0.0:
+            V = np.flipud(V).copy()
+        E = np.roll(V, -1, axis=0) - V                         # edge i: V[i] -> V[i+1]
+        L = np.hypot(E[:, 0], E[:, 1])
+        if np.any(L < 1.0e-9):
+            V = remove_duplicate_polygon_vertices(V, 1.0e-9)
+            if V.shape[0] < 3:
+                return V
+            return self._inflate_convex_group(V, ego)
+        T = E / L[:, None]
+        N = np.c_[T[:, 1], -T[:, 0]]                           # outward normal (CCW)
+        # Distance from ego center to each edge segment.
+        w = ego[None, :] - V
+        s = np.clip(np.sum(w * T, axis=1), 0.0, L)
+        closest = V + T * s[:, None]
+        d_edge = np.hypot(*(ego[None, :] - closest).T)
+        r = np.array([self._inflation_radius(d) for d in d_edge])
+        if not np.any(r > 0.0):
+            return V
+        r_max = float(np.max(r))
+        pts = []
+        for i in range(n):
+            j = (i - 1) % n                                     # previous edge
+            a = V[i] + r[j] * N[j]                              # end of offset prev edge
+            b = V[i] + r[i] * N[i]                              # start of offset this edge
+            den = _cross2d(T[j], T[i])
+            if abs(den) > 1.0e-9:
+                t = _cross2d(b - a, T[i]) / den
+                m = a + t * T[j]
+                if float(np.linalg.norm(m - V[i])) <= 2.0 * r_max + 1.0e-12:
+                    pts.append(m)
+                    continue
+            # Bevel: both offset endpoints plus the corner pushed along the
+            # outward bisector, so the tip itself keeps clearance r.
+            bis = N[j] + N[i]
+            bl = float(np.hypot(bis[0], bis[1]))
+            pts.append(a)
+            if bl > 1.0e-9:
+                pts.append(V[i] + max(r[j], r[i]) * bis / bl)
+            pts.append(b)
+        H = convex_hull_2d(np.asarray(pts, dtype=float))
+        return H if H.shape[0] >= 3 else V
+
+    def _apply_obstacle_inflation(self, packed):
+        """Replace each selected convex group by its inflated convex hull.
+
+        Applied to the final publish arrays (C++/Python/hold paths alike).
+        Velocity, type and obstacle_ref are per obstacle, so every new vertex
+        of a group copies them from the group's first vertex.  local_idx is
+        renumbered 0..m-1 in CCW order.
+        """
+        if packed is None or not bool(self.obstacle_inflation_enable):
+            return packed
+        xy, vel, obs_type, group_id, local_idx, obstacle_ref = packed
+        K = int(xy.shape[0])
+        if K == 0:
+            return packed
+        ego = np.array([float(self.ego_x), float(self.ego_y)], dtype=np.float64)
+        order = []
+        rows_by_gid = {}
+        for k in range(K):
+            g = int(group_id[k])
+            if g not in rows_by_gid:
+                rows_by_gid[g] = []
+                order.append(g)
+            rows_by_gid[g].append(k)
+        out_xy, out_rows = [], []
+        for g in order:
+            rows = sorted(rows_by_gid[g], key=lambda k: int(local_idx[k]))
+            H = self._inflate_convex_group(np.asarray(xy[rows], dtype=np.float64), ego)
+            out_xy.append(H)
+            out_rows.append(np.full(H.shape[0], rows[0], dtype=np.int64))
+        new_xy = np.vstack(out_xy)
+        src = np.concatenate(out_rows)
+        new_local = np.concatenate([np.arange(h.shape[0], dtype=np.int32) for h in out_xy])
+        return (
+            new_xy,
+            np.array(vel[src], dtype=np.float64),
+            np.array(obs_type[src], dtype=np.int32),
+            np.array(group_id[src], dtype=np.int32),
+            new_local,
+            np.array(obstacle_ref[src], dtype=np.int32),
+        )
+
     def _apply_obstacle_miss_hold(self, packed, raycast_meta, selected, now_sec):
         """Hold the last non-empty selection for a few empty cycles.
 
@@ -4329,6 +4449,7 @@ class VertexSelectorNode(object):
         packed_publish, raycast_obstacle_meta, selected = self._apply_obstacle_miss_hold(
             packed_publish, raycast_obstacle_meta, selected, now_sec
         )
+        packed_publish = self._apply_obstacle_inflation(packed_publish)
         pub_prep_ms = (time.perf_counter() - pub_prep_t0) * 1000.0
 
         current_t0 = time.perf_counter()
