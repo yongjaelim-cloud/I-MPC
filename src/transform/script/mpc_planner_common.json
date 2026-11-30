@@ -23,8 +23,8 @@
       "description": "All four exact surface constraints are relaxable; the vulnerable surface receives the larger slack penalty.",
       "variables": {
         "surface_slack_max": 1000000.0,
-        "q_nonvulnerable_slack": 100000000.0,
-        "q_vulnerable_slack": 10000000000.0
+        "q_nonvulnerable_slack": 1000000.0,
+        "q_vulnerable_slack": 100000000.0
       }
     },
     "3": {
@@ -42,7 +42,7 @@
       "description": "Minimum-distance avoidance plus impact-location-conditioned relaxation. The proposed slack penalties are rho_s*(s_k^a)^2 and rho_c*(s_k^r)^2, and rho_impact weights the impact-alignment ranking term. dt_init is fixed and is not a decision variable.",
       "variables": {
         "enable_normal_mag_avoidance_constraint": true,
-        "enable_impact_normal_constraint": true,
+        "enable_impact_normal_constraint": false,
         "collision_slack_max": 1000000.0,
         "normal_alignment_slack_max": 1000000.0,
         "rho_s": 1000000.0,
@@ -221,7 +221,7 @@
       "yawrate_max": 1.8,
       "a_min": -1.0,
       "a_max": 1.0,
-      "v_min": -0.2,
+      "v_min": -0.8,
       "v_max": 0.8,
       "v_slack_weight": 1000000.0,
       "no_acc_flag": false,

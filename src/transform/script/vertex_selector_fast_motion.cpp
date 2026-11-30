@@ -773,8 +773,13 @@ extern "C" int vertex_selector_finalize_selected(
 //  3. Observability: one face only constrains its normal direction.  The
 //     registration information matrix is eigen-decomposed and only well
 //     constrained directions are used as measurements.
-//  4. Filter: constant-velocity Kalman filter on the 2-D velocity.  The
-//     unobserved direction keeps its prior (with growing uncertainty).
+//  4. Filter: Kalman filter on the 2-D velocity.  The unobserved direction
+//     keeps its prior (with growing uncertainty).  With the turn model on
+//     (default) the state is CTRV-like, [vx, vy, omega]: the prediction
+//     rotates the velocity by omega*dt, and omega is corrected through its
+//     cross-covariance with the velocity component lateral to the motion.
+//     A constant-velocity model can only follow a turn through process noise,
+//     so its heading lags the obstacle by ~1/(filter bandwidth).
 // ---------------------------------------------------------------------------
 namespace {
 
@@ -784,6 +789,9 @@ struct MotionTrack {
     Vec2 center{};
     Vec2 velocity{};
     Mat2 P{};                       // velocity covariance
+    double omega{0.0};              // turn rate [rad/s] (CTRV)
+    Vec2 Pvw{};                     // cov(velocity, omega)
+    double Pww{0.0};                // var(omega)
     double last_stamp{0.0};
     int updates{0};                 // frames with an accepted measurement
     int rejects{0};                 // consecutive gated-out frames
@@ -809,6 +817,11 @@ double g_init_vel_sigma = 1.0; // [m/s] prior of a new track
 // on.  Time-based (not frame-count) so it does not depend on the LiDAR rate;
 // 0.2 s equals the former 3 consecutive frames at 10 Hz.
 double g_moving_confirm_sec = 0.2;
+// Turn-rate (CTRV) model.  g_turn_accel_sigma <= 0 disables it (pure CV).
+double g_turn_accel_sigma = 1.5;  // [rad/s^2] turn-rate random walk
+double g_turn_init_sigma = 1.0;   // [rad/s] prior of omega for a new/slow track
+double g_turn_max = 2.5;          // [rad/s] |omega| clamp
+double g_turn_min_speed = 0.25;   // [m/s] below this the heading (and omega) is not defined
 constexpr int kEffectivePoints = 15; // cap: hit-point noise is not independent of line-fit noise
 constexpr double kOcclusionMaxGap = 1.5; // [m] largest shadow an obstacle may re-emerge across
 
@@ -913,24 +926,84 @@ Registration register_points(const std::vector<Vec2>& pts, const std::vector<Seg
     return R;
 }
 
+// Keep the joint [v, omega] covariance positive definite after the
+// cross-covariance between the two velocity axes has been dropped.
+void sanitize_turn_cov(MotionTrack& t){
+    if(!(t.Pww>0.0)){ t.Pww=0.0; t.Pvw={}; return; }
+    double det=t.P.a*t.P.d-t.P.b*t.P.b;
+    if(!(det>EPS) || !(t.P.a>0.0)){ t.Pvw={}; return; }
+    // Pvw^T Pvv^-1 Pvw must stay below Pww.
+    double q=(t.P.d*t.Pvw.x*t.Pvw.x-2.0*t.P.b*t.Pvw.x*t.Pvw.y+t.P.a*t.Pvw.y*t.Pvw.y)/det;
+    const double cap=0.98*t.Pww;
+    if(q>cap) t.Pvw=t.Pvw*std::sqrt(cap/q);
+}
+
+void reset_turn(MotionTrack& t){
+    t.omega=0.0; t.Pvw={};
+    t.Pww=g_turn_accel_sigma>0.0 ? g_turn_init_sigma*g_turn_init_sigma : 0.0;
+}
+
+// Time update.  CV: v constant.  CTRV: v <- R(omega dt) v with Jacobian
+// F = [[R, G], [0, 1]], G = d(Rv)/d(omega) = dt * J * R v (J: +90 deg).
+void kf_predict(MotionTrack& t, double dt){
+    const double qv=g_accel_sigma*g_accel_sigma*dt*dt;
+    if(g_turn_accel_sigma>0.0){
+        if(norm(t.velocity)<g_turn_min_speed){
+            reset_turn(t);   // heading undefined: forget the turn
+        } else {
+            const double th=t.omega*dt, c=std::cos(th), s=std::sin(th);
+            Vec2 v{c*t.velocity.x-s*t.velocity.y, s*t.velocity.x+c*t.velocity.y};
+            Vec2 G{-v.y*dt, v.x*dt};
+            // R P R^T
+            const double a=t.P.a, b=t.P.b, d=t.P.d;
+            double ra=c*c*a-2.0*c*s*b+s*s*d;
+            double rb=c*s*(a-d)+(c*c-s*s)*b;
+            double rd=s*s*a+2.0*c*s*b+c*c*d;
+            Vec2 RPvw{c*t.Pvw.x-s*t.Pvw.y, s*t.Pvw.x+c*t.Pvw.y};
+            t.P.a=ra+2.0*RPvw.x*G.x+t.Pww*G.x*G.x;
+            t.P.b=t.P.c=rb+RPvw.x*G.y+RPvw.y*G.x+t.Pww*G.x*G.y;
+            t.P.d=rd+2.0*RPvw.y*G.y+t.Pww*G.y*G.y;
+            t.Pvw=RPvw+G*t.Pww;
+            t.velocity=v;
+            t.Pww+=g_turn_accel_sigma*g_turn_accel_sigma*dt*dt;
+        }
+    }
+    t.P.a+=qv; t.P.d+=qv;
+    sanitize_turn_cov(t);
+}
+
 // Scalar Kalman update of the velocity component along unit direction h,
 // decoupled from the orthogonal component.  A full 2-D update would let a
 // slightly tilted line normal (a 1-2 deg fit error) leak normal-direction
 // noise into the unobserved tangential direction through the large prior
-// variance there; the decoupled form cannot do that.
+// variance there; the decoupled form cannot do that.  omega is updated
+// jointly with the h component (through cov(h.v, omega)); the orthogonal
+// component is untouched because cov(h.v, hp.v) is dropped.
 void kf_axis_update(MotionTrack& t, Vec2 h, double z, double r){
     h=normalized(h); if(norm2(h)<=EPS || !(r>0.0)) return;
     Vec2 hp{-h.y,h.x};
     double Phh=t.P.a*h.x*h.x+2.0*t.P.b*h.x*h.y+t.P.d*h.y*h.y;
     double Ppp=t.P.a*hp.x*hp.x+2.0*t.P.b*hp.x*hp.y+t.P.d*hp.y*hp.y;
+    double Phw=dot(h,t.Pvw), Ppw=dot(hp,t.Pvw);
     double vh=dot(h,t.velocity);
-    double K=Phh/(Phh+r);
-    t.velocity=t.velocity+h*(K*(z-vh));
+    const double S=Phh+r, innov=z-vh;
+    double K=Phh/S;
+    t.velocity=t.velocity+h*(K*innov);
+    if(g_turn_accel_sigma>0.0 && t.Pww>0.0){
+        t.omega+=(Phw/S)*innov;
+        t.omega=std::max(-g_turn_max,std::min(g_turn_max,t.omega));
+        t.Pww=std::max(1e-6,t.Pww-Phw*Phw/S);
+        Phw=(1.0-K)*Phw;
+    } else {
+        Phw=Ppw=0.0;
+    }
     Phh=(1.0-K)*Phh;
     // P = Phh h h^T + Ppp hp hp^T (cross-covariance dropped on purpose)
     t.P.a=Phh*h.x*h.x+Ppp*hp.x*hp.x;
     t.P.b=t.P.c=Phh*h.x*h.y+Ppp*hp.x*hp.y;
     t.P.d=Phh*h.y*h.y+Ppp*hp.y*hp.y;
+    t.Pvw=h*Phw+hp*Ppw;
+    sanitize_turn_cov(t);
 }
 
 double axis_nis(const MotionTrack& t, Vec2 h, double z, double r){
@@ -956,6 +1029,26 @@ extern "C" void vertex_selector_motion_set_noise(double meas_sigma, double accel
 // Optional tuning hook. Values < 0 leave the current setting unchanged.
 extern "C" void vertex_selector_motion_set_moving_confirm(double confirm_sec){
     if(confirm_sec>=0.0 && std::isfinite(confirm_sec)) g_moving_confirm_sec=confirm_sec;
+}
+
+// Optional tuning hook for the turn-rate (CTRV) model.  turn_accel_sigma
+// <= 0 disables it (constant velocity); other values <= 0 are left unchanged.
+extern "C" void vertex_selector_motion_set_turn(double turn_accel_sigma, double turn_init_sigma,
+                                               double turn_max, double turn_min_speed){
+    if(std::isfinite(turn_accel_sigma)) g_turn_accel_sigma=std::max(0.0,turn_accel_sigma);
+    if(turn_init_sigma>0.0 && std::isfinite(turn_init_sigma)) g_turn_init_sigma=turn_init_sigma;
+    if(turn_max>0.0 && std::isfinite(turn_max)) g_turn_max=turn_max;
+    if(turn_min_speed>0.0 && std::isfinite(turn_min_speed)) g_turn_min_speed=turn_min_speed;
+}
+
+// Turn rate [rad/s] of each group of the last vertex_selector_motion_update
+// call (same indexing as motion_meta).  Returns the number written.
+std::vector<double> g_last_turn_rates;
+extern "C" int vertex_selector_motion_get_turn_rates(double* out, int cap){
+    int n=(int)g_last_turn_rates.size();
+    if(!out || cap<n) return -n;
+    for(int i=0;i<n;++i) out[i]=g_last_turn_rates[(size_t)i];
+    return n;
 }
 
 extern "C" int vertex_selector_motion_update(
@@ -1128,6 +1221,7 @@ extern "C" int vertex_selector_motion_update(
     }
 
     // ---- per-group filtering ------------------------------------------------
+    g_last_turn_rates.assign((size_t)n_groups,0.0);
     int record_row=0;
     std::vector<char> prev_used(prev.size(),0);
     for(int ci=0;ci<n_groups;++ci){
@@ -1140,15 +1234,18 @@ extern "C" int vertex_selector_motion_update(
             const MotionTrack&T=prev[(size_t)pi];
             prev_used[(size_t)pi]=1;
             cg.velocity=T.velocity; cg.P=T.P; cg.updates=T.updates; cg.rejects=T.rejects;
+            cg.omega=T.omega; cg.Pvw=T.Pvw; cg.Pww=T.Pww;
             cg.moving_since=T.moving_since; cg.moving_state=T.moving_state;
             cg.last_stamp=T.last_stamp;
             const double dt=observation_stamp-T.last_stamp;
             dt_rec=std::isfinite(dt)?dt:0.0;
 
             if(!same_observation && dt>1e-6 && dt<=track_max_dt){
-                double q=g_accel_sigma*g_accel_sigma*dt*dt;
-                cg.P.a+=q; cg.P.d+=q;
-                Vec2 off=cg.velocity*dt;
+                const Vec2 v_before=cg.velocity;
+                kf_predict(cg,dt);
+                // Displacement over dt; with a turn the mean velocity is ~ the
+                // average of the start and end velocities.
+                Vec2 off=(v_before+cg.velocity)*(0.5*dt);
                 bool measured=false;
 
                 Registration reg=register_points(pts[(size_t)ci],T.segments,off,match_gate);
@@ -1166,6 +1263,7 @@ extern "C" int vertex_selector_motion_update(
                         // (start/stop/turn).  Re-open the filter instead of locking.
                         double p0=g_init_vel_sigma*g_init_vel_sigma;
                         cg.P.a=std::max(cg.P.a,p0); cg.P.d=std::max(cg.P.d,p0); cg.P.b=cg.P.c=0.0;
+                        reset_turn(cg);
                         gated=false;
                     }
                     if(plausible && !gated){
@@ -1239,12 +1337,15 @@ extern "C" int vertex_selector_motion_update(
             cg.velocity={}; cg.updates=0; cg.rejects=0;
             double p0=g_init_vel_sigma*g_init_vel_sigma;
             cg.P=Mat2{p0,0.0,0.0,p0};
+            reset_turn(cg);
         }
         if(!same_observation) cg.last_stamp=observation_stamp;
         cg.hits=pts[(size_t)ci];
 
         double speed=norm(cg.velocity);
-        if(!std::isfinite(speed)){ cg.velocity={}; speed=0.0; cg.P=Mat2{1,0,0,1}; }
+        if(!std::isfinite(speed) || !std::isfinite(cg.omega)){
+            cg.velocity={}; speed=0.0; cg.P=Mat2{1,0,0,1}; reset_turn(cg);
+        }
         if(speed>velocity_max){ cg.velocity=cg.velocity*(velocity_max/speed); speed=velocity_max; }
         const bool velocity_valid=enable_velocity && cg.updates>=2;
 
@@ -1261,6 +1362,7 @@ extern "C" int vertex_selector_motion_update(
             }
         }
         bool moving=cg.moving_state;
+        g_last_turn_rates[(size_t)ci]=(speed>=g_turn_min_speed)?cg.omega:0.0;
 
         if(out_motion_meta){
             double*m=out_motion_meta+7*ci;

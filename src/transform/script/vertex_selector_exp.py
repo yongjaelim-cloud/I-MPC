@@ -587,6 +587,10 @@ class _CppVertexPipeline(object):
         if self.motion_set_moving_confirm_fn is not None:
             self.motion_set_moving_confirm_fn.argtypes = [ctypes.c_double]
             self.motion_set_moving_confirm_fn.restype = None
+        self.motion_set_turn_fn = getattr(self.lib, "vertex_selector_motion_set_turn", None)
+        if self.motion_set_turn_fn is not None:
+            self.motion_set_turn_fn.argtypes = [ctypes.c_double] * 4
+            self.motion_set_turn_fn.restype = None
         self._capacities = None
         self.last_kernel_ms = 0.0
         self.last_motion_ms = 0.0
@@ -1475,16 +1479,30 @@ class VertexSelectorNode(object):
         # 2026-11-01 bag (static-obstacle false 'moving' 16.7% -> 5.6%):
         # the C++ defaults (0.03 m, 2.0 m/s^2) underestimate the frame-to-frame
         # line-fit / ego-pose noise and barely filter (Kalman gain ~0.9).
+        # accel_sigma 0.5 -> 2.0 (2026-11-15, replay of the 19-53-40 bag): with
+        # 0.5 the velocity filter time constant was ~1 s, so a turning obstacle's
+        # heading lagged by 0.3-1.0 s (median heading error 23 deg -> 15 deg).
         self.motion_meas_sigma = float(rospy.get_param(
             "~motion_meas_sigma", self.selector_cfg.get("motion_meas_sigma", 0.10)))
         self.motion_accel_sigma = float(rospy.get_param(
-            "~motion_accel_sigma", self.selector_cfg.get("motion_accel_sigma", 0.5)))
+            "~motion_accel_sigma", self.selector_cfg.get("motion_accel_sigma", 2.0)))
         self.motion_init_vel_sigma = float(rospy.get_param(
             "~motion_init_vel_sigma", self.selector_cfg.get("motion_init_vel_sigma", 1.0)))
         # Seconds the speed must stay above vertex_dynamic_speed_threshold before
         # an obstacle is flagged moving (rate independent; 0.2 s = old 3 frames @10 Hz).
         self.motion_moving_confirm_sec = float(rospy.get_param(
             "~motion_moving_confirm_sec", self.selector_cfg.get("motion_moving_confirm_sec", 0.3)))
+        # Turn-rate (CTRV) model of the C++ tracker: the velocity is rotated by
+        # omega*dt in the prediction, so a turning obstacle's heading does not
+        # lag.  motion_turn_accel_sigma <= 0 falls back to constant velocity.
+        self.motion_turn_accel_sigma = float(rospy.get_param(
+            "~motion_turn_accel_sigma", self.selector_cfg.get("motion_turn_accel_sigma", 1.5)))
+        self.motion_turn_init_sigma = float(rospy.get_param(
+            "~motion_turn_init_sigma", self.selector_cfg.get("motion_turn_init_sigma", 1.0)))
+        self.motion_turn_max = float(rospy.get_param(
+            "~motion_turn_max", self.selector_cfg.get("motion_turn_max", 2.5)))
+        self.motion_turn_min_speed = float(rospy.get_param(
+            "~motion_turn_min_speed", self.selector_cfg.get("motion_turn_min_speed", 0.25)))
         # Previous raycast-reconstructed obstacle groups used for temporal
         # association.  Each entry stores the fitted visible vertices and the
         # obstacle-level velocity estimated from those vertices.
@@ -1746,6 +1764,13 @@ class VertexSelectorNode(object):
                             float(self.motion_init_vel_sigma))
                     if pipeline.motion_set_moving_confirm_fn is not None:
                         pipeline.motion_set_moving_confirm_fn(float(self.motion_moving_confirm_sec))
+                    if pipeline.motion_set_turn_fn is not None:
+                        pipeline.motion_set_turn_fn(
+                            float(self.motion_turn_accel_sigma), float(self.motion_turn_init_sigma),
+                            float(self.motion_turn_max), float(self.motion_turn_min_speed))
+                    elif self.motion_turn_accel_sigma > 0.0:
+                        rospy.logwarn("[vertex_selector] %s has no turn-rate model; rebuild it "
+                                      "(build_vertex_selector_fast_motion.sh)", candidate)
                     self.cpp_vertex_pipeline = pipeline
                     self.cpp_vertex_library = candidate
                     rospy.loginfo(
